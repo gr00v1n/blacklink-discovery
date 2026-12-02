@@ -6,8 +6,8 @@ import json
 from importlib.metadata import version
 from urllib.parse import urlsplit
 
+from .browser_policy import Samples, evidence, pattern
 from .collect import crawl, process, record_expansion
-from .extract import Mention
 from .static_http import DEFAULT_FINGERPRINTS, validate_fingerprints
 from .store import Store
 from .urls import authorized, canonical_url, normalize_hosts
@@ -46,30 +46,14 @@ def load_config(store: Store, run: int) -> dict:
     return json.loads(row[0])
 
 
-def status(store: Store, run: int) -> dict:
+def coverage(store: Store, run: int) -> dict:
     row = require_run(store, run)
     counts = dict(
         store.db.execute("SELECT state,COUNT(*) FROM queue WHERE run_id=? GROUP BY state", (run,))
     )
-    latest = store.db.execute(
-        "SELECT time,event,detail FROM run_events WHERE run_id=? ORDER BY id DESC LIMIT 1", (run,)
-    ).fetchone()
     config_row = store.db.execute(
         "SELECT config FROM run_configs WHERE run_id=?", (run,)
     ).fetchone()
-    tables = {
-        item[0] for item in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    }
-    observations = (
-        dict(
-            store.db.execute(
-                "SELECT state,COUNT(*) FROM request_observations WHERE run_id=? GROUP BY state",
-                (run,),
-            )
-        )
-        if "request_observations" in tables
-        else {}
-    )
     fallback = (
         [
             dict(item)
@@ -78,7 +62,7 @@ def status(store: Store, run: int) -> dict:
                 (run,),
             )
         ]
-        if "browser_fallbacks" in tables
+        if store.db.execute("SELECT 1 FROM sqlite_master WHERE name='browser_fallbacks'").fetchone()
         else []
     )
     config = json.loads(config_row[0]) if config_row else None
@@ -89,23 +73,73 @@ def status(store: Store, run: int) -> dict:
     )
     return {
         "run": dict(row),
-        "config": json.loads(config_row[0]) if config_row else None,
+        **(
+            {
+                "browser_skip_reasons": dict(
+                    store.db.execute(
+                        "SELECT p.reason,COUNT(*) FROM browser_policy_pages p JOIN browser_fallbacks b USING(run_id,site,url) WHERE p.run_id=? AND b.state IN ('skipped_browser_inert','skipped_browser_depth','skipped_browser_pattern') GROUP BY p.reason",
+                        (run,),
+                    )
+                )
+            }
+            if config
+            and (
+                config.get("browser_skip_inert")
+                or config.get("browser_sample_per_pattern")
+                or config.get("browser_max_depth") is not None
+            )
+            else {}
+        ),
+        "config": config,
         "queue": counts,
+        "browser_fallbacks": fallback,
+        "browser_pending": browser_pending,
+        "queue_exhausted": counts.get("pending", 0) == 0,
+        "workflow_exhausted": counts.get("pending", 0) == 0 and browser_pending == 0,
+        "coverage_clear": bool(counts)
+        and all(state in {"done", "skipped_type"} for state in counts)
+        and all(item["state"] == "captured" for item in fallback)
+        and browser_pending == 0,
+    }
+
+
+def status(store: Store, run: int) -> dict:
+    report = coverage(store, run)
+    latest = store.db.execute(
+        "SELECT time,event,detail FROM run_events WHERE run_id=? ORDER BY id DESC LIMIT 1", (run,)
+    ).fetchone()
+    tables = {r[0] for r in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    stats = store.db.execute(
+        "SELECT review_scope,COUNT(*),COUNT(DISTINCT CASE WHEN decision='hostname' THEN host END) "
+        "FROM effective_findings WHERE run_id=? GROUP BY review_scope",
+        (run,),
+    ).fetchall()
+    return {
+        **report,
+        "review_scopes": {scope: count for scope, count, _ in stats},
         "resources": store.db.execute(
             "SELECT COUNT(*) FROM resources WHERE run_id=?", (run,)
         ).fetchone()[0],
-        "findings": store.db.execute(
-            "SELECT COUNT(*) FROM findings f JOIN resources r ON r.id=f.resource_id WHERE r.run_id=?",
-            (run,),
-        ).fetchone()[0],
-        "domains": store.db.execute(
-            "SELECT COUNT(DISTINCT f.host) FROM findings f JOIN resources r ON r.id=f.resource_id WHERE r.run_id=? AND f.host_type IN ('dns','ip','single_label')",
-            (run,),
-        ).fetchone()[0],
+        "findings": sum(count for _, count, _ in stats),
+        # Confirmed hosts all belong to the 'decided' scope.
+        "domains": sum(hosts for _, _, hosts in stats),
         "last_event": dict(latest) if latest else None,
-        "request_observations": observations,
-        "browser_fallbacks": fallback,
-        "browser_pending": browser_pending,
+        "jev": [
+            dict(item)
+            for item in store.db.execute(
+                "SELECT time,event,detail FROM run_events WHERE run_id=? "
+                "AND event IN ('jev_pending','jev_started','jev_finished','jev_error') ORDER BY id DESC LIMIT 1",
+                (run,),
+            )
+        ],
+        "request_observations": dict(
+            store.db.execute(
+                "SELECT state,COUNT(*) FROM request_observations WHERE run_id=? GROUP BY state",
+                (run,),
+            )
+        )
+        if "request_observations" in tables
+        else {},
         "static_requests": [
             dict(item)
             for item in store.db.execute(
@@ -115,12 +149,6 @@ def status(store: Store, run: int) -> dict:
         ]
         if "static_requests" in tables
         else [],
-        "queue_exhausted": counts.get("pending", 0) == 0,
-        "workflow_exhausted": counts.get("pending", 0) == 0 and browser_pending == 0,
-        "coverage_clear": bool(counts)
-        and all(state in {"done", "skipped_type"} for state in counts)
-        and all(item["state"] == "captured" for item in fallback)
-        and browser_pending == 0,
         "note": "Queue exhaustion is not a claim of whole-site completeness; process liveness must be checked separately.",
     }
 
@@ -188,13 +216,7 @@ def merge_browser(store: Store, run: int, browser_run: int, site: str, depth: in
             row["url"], site, row["kind"] != "html", normalize_hosts(config["asset_hosts"])
         ):
             continue
-        mentions = [
-            Mention(*item)
-            for item in store.db.execute(
-                "SELECT host,registered,host_type,start,end,line,col,source,method,evidence FROM findings WHERE resource_id=?",
-                (row["id"],),
-            )
-        ]
+        mentions = store.resource_mentions(row["id"])
         resource = process(
             store,
             run,
@@ -255,10 +277,11 @@ def replay_expansions(store: Store, run: int, config: dict):
             "AND (source.url=bd.url OR source.url=bd.url||'#dom') "
             "LEFT JOIN expansions e ON e.resource_id=r.id "
             "WHERE r.run_id=? AND r.status>=200 AND r.status<300 "
-            "AND r.collector IN ('static','browser_supplement') "
+            "AND (r.collector IN ('static','browser_supplement') OR "
+            "(? AND r.collector='katana' AND COALESCE(r.error,'')='' AND q.state IN ('pending','done','failed'))) "
             "AND (q.url IS NOT NULL OR origin.url IS NOT NULL)) "
             "SELECT * FROM candidates WHERE expanded_depth IS NULL OR depth<expanded_depth ORDER BY depth,id",
-            (run,),
+            (run, bool(config.get("katana_sha256"))),
         ).fetchall()
         if not rows:
             return
@@ -279,13 +302,7 @@ def replay_expansions(store: Store, run: int, config: dict):
                     collector=row["collector"],
                     encoding=row["encoding"],
                     parent_resource_id=row["parent_resource_id"],
-                    mentions=[
-                        Mention(*item)
-                        for item in store.db.execute(
-                            "SELECT host,registered,host_type,start,end,line,col,source,method,evidence FROM findings WHERE resource_id=?",
-                            (row["id"],),
-                        )
-                    ],
+                    mentions=store.resource_mentions(row["id"]),
                 )
                 if resource is None:
                     # Old batches may contain binary records; do not replay them forever.
@@ -301,6 +318,13 @@ def replay_expansions(store: Store, run: int, config: dict):
 
 def resume(store: Store, run: int, max_urls: int = 0):
     config = load_config(store, run)
+    if (
+        "katana_sha256" in config
+        and not store.db.execute(
+            "SELECT 1 FROM run_events WHERE run_id=? AND event='import_finished'", (run,)
+        ).fetchone()
+    ):
+        raise ValueError("unfinished Katana import; repeat the scan with the same seed snapshots")
     event(store, run, "started", "resume with saved authorization and configuration")
     try:
         used = 0
@@ -328,9 +352,8 @@ def resume(store: Store, run: int, max_urls: int = 0):
             if config.get("browser_fallback") or config.get("browser_crawl"):
                 browser_wave(store, run, config)
             replay_expansions(store, run, config)
-            if max_urls and used >= max_urls:
-                break
-            if status(store, run)["queue_exhausted"]:
+            report = coverage(store, run)
+            if (max_urls and used >= max_urls) or report["queue_exhausted"]:
                 break
     except KeyboardInterrupt:
         store.db.rollback()
@@ -343,22 +366,36 @@ def resume(store: Store, run: int, max_urls: int = 0):
     event(
         store,
         run,
-        "queue_exhausted" if status(store, run)["queue_exhausted"] else "paused",
+        "queue_exhausted" if report["queue_exhausted"] else "paused",
         "check coverage before declaring completion",
     )
+    if config.get("jev_review") and report["workflow_exhausted"]:
+        event(
+            store,
+            run,
+            "jev_pending",
+            "collection complete; run offline jev-plan and explicitly approve remote review",
+        )
 
 
 def browser_candidates(store: Store, run: int, config: dict):
     approved = {canonical_url(site) for site in config["sites"]}
+    revisit = ""
+    if config.get("browser_skip_inert") or config.get("browser_sample_per_pattern"):
+        revisit = " OR (b.state IN ('skipped_browser_inert','skipped_browser_pattern') AND EXISTS (SELECT 1 FROM browser_policy_pages p JOIN static_requests s USING(run_id,site,url) WHERE p.run_id=q.run_id AND p.site=q.site AND p.url=q.url AND s.id>p.request_id))"
+        revisit += " OR (b.state IN ('skipped_browser_inert','skipped_browser_pattern') AND EXISTS(SELECT 1 FROM resources x WHERE x.run_id=q.run_id AND x.site=q.site AND x.url=q.url AND x.collector NOT IN ('browser_url','katana_url','static','static_received') AND (x.status IS NOT 200 OR COALESCE(x.error,'')!='' OR NOT EXISTS(SELECT 1 FROM resources s WHERE s.run_id=q.run_id AND s.site=q.site AND s.url=q.url AND s.collector='static_received' AND s.evidence_path=x.evidence_path))))"
     rows = store.db.execute(
-        "SELECT DISTINCT r.site,r.url,q.depth FROM resources r JOIN queue q ON q.run_id=r.run_id AND q.site=r.site AND q.url=r.url WHERE r.run_id=? AND ((r.status=403 AND q.state='failed') OR (? AND r.status>=200 AND r.status<300)) AND r.kind='html' AND q.state IN ('failed','done') AND q.asset=0 AND NOT EXISTS(SELECT 1 FROM browser_fallbacks b WHERE b.run_id=r.run_id AND b.site=r.site AND b.url=r.url AND b.state!='started') ORDER BY q.depth,r.site,r.url",
-        (run, bool(config.get("browser_crawl"))),
+        "SELECT DISTINCT r.site,r.url,q.depth,b.state FROM resources r JOIN queue q ON q.run_id=r.run_id AND q.site=r.site AND q.url=r.url LEFT JOIN browser_fallbacks b USING(run_id,site,url) WHERE r.run_id=? AND ((r.status=403 AND q.state='failed') OR (? AND r.status>=200 AND r.status<300)) AND r.kind='html' AND q.state IN ('failed','done') AND q.asset=0 AND (b.state IS NULL OR b.state='started' OR (b.state='skipped_browser_depth' AND q.depth<=?)"
+        + revisit
+        + ") ORDER BY q.depth,r.site,r.url",
+        (run, bool(config.get("browser_crawl")), config.get("browser_max_depth")),
     ).fetchall()
     selected = []
     for row in rows:
         path = urlsplit(row["url"]).path.lower()
         if (
             canonical_url(row["site"]) not in approved
+            or not authorized(row["url"], row["site"], False, set())
             or path.endswith(("robots.txt", ".xml", ".xml.gz"))
             or "sitemap" in path
         ):
@@ -370,11 +407,55 @@ def browser_candidates(store: Store, run: int, config: dict):
 def browser_wave(store: Store, run: int, config: dict):
     from .browser import collect_browser
 
+    depth = config.get("browser_max_depth")
+    quota = config.get("browser_sample_per_pattern")
+    samples = Samples(store, run) if quota else None
     for row in browser_candidates(store, run, config):
-        store.db.execute(
-            "INSERT OR IGNORE INTO browser_fallbacks(run_id,site,url,state) VALUES(?,?,?,'started')",
-            (run, row["site"], row["url"]),
+        key = run, row["site"], row["url"]
+        sig = pattern(*key[1:])
+        render_reason = "render"
+        reason, features, stamp = None, None, 0
+        if depth is not None and row["depth"] > depth:
+            reason = "depth"
+        elif samples or config.get("browser_skip_inert"):
+            rule, features, stamp = evidence(store, key)
+            if row["state"] != "started":
+                if rule and config.get("browser_skip_inert"):
+                    reason = rule
+                elif samples and samples.limited(sig, quota, features):
+                    reason = "pattern"
+                elif samples and samples.used[sig] >= quota:
+                    render_reason = (
+                        "missing_evidence"
+                        if features is None
+                        else "no_successful_baseline"
+                        if sig not in samples.baselines
+                        else "new_host_or_script"
+                    )
+        state = (
+            "skipped_browser_" + (reason if reason in ("depth", "pattern") else "inert")
+            if reason
+            else "started"
         )
+        if depth is not None or samples or config.get("browser_skip_inert"):
+            store.db.execute(
+                "INSERT OR REPLACE INTO browser_policy_pages VALUES(?,?,?,?,?,?,?)",
+                (
+                    *key,
+                    sig,
+                    reason or render_reason,
+                    stamp,
+                    json.dumps(sorted(features)) if features is not None else None,
+                ),
+            )
+        store.db.execute(
+            "INSERT INTO browser_fallbacks(run_id,site,url,state) VALUES(?,?,?,?) ON CONFLICT(run_id,site,url) DO UPDATE SET state=excluded.state",
+            (*key, state),
+        )
+        if reason:
+            continue
+        if samples and row["state"] != "started":
+            samples.used[sig] += 1
         event(store, run, "fallback_started", row["url"])
         previous = store.db.execute(
             "SELECT browser_run_id FROM browser_fallbacks WHERE run_id=? AND site=? AND url=?",
@@ -392,13 +473,15 @@ def browser_wave(store: Store, run: int, config: dict):
                 parent_site=row["site"],
             )
         )
-        result = status(store, supplemental)
+        result = coverage(store, supplemental)
         current_depth = store.db.execute(
             "SELECT depth FROM queue WHERE run_id=? AND site=? AND url=?",
             (run, row["site"], row["url"]),
         ).fetchone()[0]
         merge_browser(store, run, supplemental, row["site"], current_depth, config)
         state = "captured" if result["coverage_clear"] else "partial"
+        if samples and state == "captured" and features is not None:
+            samples.baselines[sig].update(features)
         store.db.execute(
             "UPDATE browser_fallbacks SET browser_run_id=?,state=? WHERE run_id=? AND site=? AND url=?",
             (supplemental, state, run, row["site"], row["url"]),
@@ -409,10 +492,12 @@ def browser_wave(store: Store, run: int, config: dict):
             "fallback_" + state,
             json.dumps({"url": row["url"], "browser_run_id": supplemental}),
         )
+    store.db.commit()
 
 
-def verify(store: Store, run: int) -> dict:
+def verify(store: Store, run: int, *, report=None, hashes=None) -> dict:
     require_run(store, run)
+    hashes = {} if hashes is None else hashes
     issues = []
     checked = 0
     resources = store.db.execute(
@@ -429,16 +514,26 @@ def verify(store: Store, run: int) -> dict:
             if path is None or not path.is_relative_to(root) or not path.is_file():
                 issues.append({"resource": resource["id"], "problem": f"missing/unsafe {field}"})
                 continue
-            data = path.read_bytes()
             expected = path.name.removesuffix(".utf8")
-            if hashlib.sha256(data).hexdigest() != expected:
+            stat = path.stat()
+            key = (path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            data = None
+            if key not in hashes:
+                data = path.read_bytes()
+                hashes[key] = hashlib.sha256(data).hexdigest()
+            if hashes[key] != expected:
                 issues.append({"resource": resource["id"], "problem": f"hash mismatch: {field}"})
             if field == "text_path":
                 try:
+                    if data is None:
+                        data = path.read_bytes()
                     text = data.decode("utf-8")
                 except UnicodeDecodeError:
                     issues.append({"resource": resource["id"], "problem": "invalid UTF-8 view"})
-        if text is not None:
+        findings = store.db.execute(
+            "SELECT start,end,line,col FROM findings WHERE resource_id=?", (resource["id"],)
+        ).fetchall()
+        if text is not None and findings:
             from .text import Positions
 
             positions = Positions(text)
@@ -447,9 +542,7 @@ def verify(store: Store, run: int) -> dict:
                 if dict(resource).get("collector", "legacy") == "legacy"
                 else None
             )
-            for finding in store.db.execute(
-                "SELECT start,end,line,col FROM findings WHERE resource_id=?", (resource["id"],)
-            ):
+            for finding in findings:
                 a, b = finding["start"], finding["end"]
                 if (
                     not 0 <= a < b <= len(text)
@@ -466,7 +559,7 @@ def verify(store: Store, run: int) -> dict:
                     issues.append(
                         {"resource": resource["id"], "problem": "invalid evidence position"}
                     )
-    report = status(store, run)
+    report = coverage(store, run) if report is None else report
     return {
         "run_id": run,
         "integrity_ok": not issues,

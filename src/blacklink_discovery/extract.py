@@ -3,6 +3,7 @@
 import html
 import ipaddress
 import json
+import mimetypes
 import re
 import unicodedata
 from array import array
@@ -12,85 +13,43 @@ from functools import lru_cache
 from urllib.parse import unquote, urlsplit
 
 import idna
+import tinycss2
 import tldextract
 import tree_sitter_javascript
 from tree_sitter import Language, Parser
 
+from .classification import (
+    bound_comment_arguments,
+    classify,
+    comment_code_spans,
+    text_role,
+    unresolved_comment_members,
+)
 from .markup import Markup
+from .namespace import public_suffix_allowed
 from .text import Positions
 
-PSL = tldextract.TLDExtract(suffix_list_urls=(), include_psl_private_domains=True)
-URL = re.compile(r"(?:(?:https?|wss?)://|(?<![\w+/:\-])//)[^\s<>\"'`]+", re.IGNORECASE)
+PSL = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None, include_psl_private_domains=True)
+MIME = mimetypes.MimeTypes()
 BASE64_DATA = re.compile(r"data:[^,\s\"'<>]*;base64,[A-Za-z0-9+/=]+", re.IGNORECASE)
 ASCII_HOST = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[.])+[a-zA-Z][a-zA-Z0-9-]*")
-FILES = {
-    "js",
-    "mjs",
-    "cjs",
-    "vue",
-    "jsx",
-    "tsx",
-    "ts",
-    "scss",
-    "less",
-    "css",
-    "png",
-    "jpg",
-    "jpeg",
-    "gif",
-    "svg",
-    "webp",
-    "ico",
-    "json",
-    "map",
-    "woff",
-    "woff2",
-    "pdf",
-    "txt",
-    "html",
-    "htm",
-    "zip",
-    "ttf",
-    "otf",
-    "eot",
-    "xml",
-    "dtd",
-    "shtml",
-    "aspx",
-    "php",
-    "mp4",
-    "doc",
-    "docx",
-    "apk",
-    "git",
-    "md",
-}
 ESCAPES = re.compile(
     r"\\(?:\r\n|[\r\n\u2028\u2029]|u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)", re.DOTALL
 )
 CSS_ESCAPES = re.compile(r"\\(?:[0-9a-fA-F]{1,6}[ \t\r\n\f]?|\r\n|[\r\n\f]|.)", re.DOTALL)
 ENTITIES = re.compile(r"&(?:#[xX][0-9a-fA-F]+;?|#\d+;?|[a-zA-Z][a-zA-Z0-9]+;)")
-PERCENT = re.compile(r"(?:%[0-9a-fA-F]{2})+")
+# Decode UTF-8 characters separately so unrelated characters keep distinct spans.
+PERCENT = re.compile(
+    r"%(?:[cC][2-9a-fA-F]|[dD][0-9a-fA-F])(?:%[89aAbB][0-9a-fA-F])"
+    r"|%[eE][0-9a-fA-F](?:%[89aAbB][0-9a-fA-F]){2}"
+    r"|%[fF][0-4](?:%[89aAbB][0-9a-fA-F]){3}|%[0-9a-fA-F]{2}"
+)
 SVG_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 SVG_ARITY = {"m": 2, "l": 2, "h": 1, "v": 1, "c": 6, "s": 4, "q": 4, "t": 2, "a": 7}
-CSS_DIMENSION = re.compile(
-    r"(?<![\w./-])[+-]?(?:[0-9]+\.[0-9]+|\.[0-9]+)"
-    r"(?:px|em|rem|ex|ch|vw|vh|vmin|vmax|cm|mm|in|pt|pc|deg|rad|grad|turn|ms|s)(?![\w.-])",
-    re.IGNORECASE,
-)
-CSS_TOKEN = re.compile(r"/\*.*?\*/|<!--.*?-->|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'", re.DOTALL)
 ATTRIBUTE = re.compile(r"(?<![\w:@-])([\w:@-]+)\s*=\s*([\"'])(.*?)\2", re.DOTALL)
-CSS_SELECTOR_HOST = re.compile(r"(?<![\w.-])[a-zA-Z][\w-]*(?:\.[\w-]+)+")
-TIME_FORMAT = re.compile(r"(?:T|(?<![A-Za-z]))(?:HH?|hh?):mm?:ss?\.S{1,9}Z?(?![A-Za-z])")
-VERSION = re.compile(r"v?[0-9]+(?:\.[0-9]+)+(?:[-+][a-zA-Z0-9.-]+)?")
-SCIENTIFIC_NUMBER = re.compile(r"[0-9]+\.[0-9]+[eE][+-]?[0-9]+")
 JSON_STRING = re.compile(r'"(?:\\.|[^"\\])*"')
 JSON_ESCAPE = re.compile(
     r"\\u[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|" + ESCAPES.pattern
-)
-BOOTSTRAP_KEY = re.compile(
-    r"(?:[a-z]+\.)*bs\.(?:alert|affix|button|carousel|collapse|dropdown|modal|popover|scrollspy|select|tab|toast|tooltip)(?:\.[a-z-]+)*",
-    re.IGNORECASE,
 )
 
 
@@ -134,40 +93,43 @@ def json_sources(text: str):
             offset += 1
 
 
+def js_identifier_context(node, data: bytes, parents) -> bool:
+    parent = parents.get(node.id)
+    while parent is not None and parent.type in {"parenthesized_expression", "binary_expression"}:
+        node, parent = parent, parents.get(parent.id)
+    # An unqualified string argument can be a property identifier, command or
+    # hostname. Its valid TLD does not establish which role the call expects.
+    if parent is not None and parent.type == "arguments":
+        return True
+    if parent is None or parent.type != "assignment_expression":
+        return False
+    left = parent.child_by_field_name("left")
+    prop = (
+        left.child_by_field_name("property") if left and left.type == "member_expression" else None
+    )
+    return bool(prop and data[prop.start_byte : prop.end_byte] == b"type")
+
+
+def js_open_edges(node, data, parents):
+    """A literal/constant expression may be only part of a concatenated host."""
+    left = right = False
+    parent = parents.get(node.id)
+    while parent is not None and parent.type in {"parenthesized_expression", "binary_expression"}:
+        if parent.type == "binary_expression":
+            operator = parent.child_by_field_name("operator")
+            if operator is None or data[operator.start_byte : operator.end_byte] != b"+":
+                break
+            right |= parent.child_by_field_name("left").id == node.id
+            left |= parent.child_by_field_name("right").id == node.id
+        node, parent = parent, parents.get(parent.id)
+    return left, right
+
+
 def js_key_context(node, data: bytes, parents) -> bool:
+    """Known API argument roles, never names of domains, variables or vendors."""
     parent = parents.get(node.id)
     if parent is None:
         return False
-    ancestor = parent
-    for _ in range(6):
-        if ancestor.type == "pair":
-            key = ancestor.child_by_field_name("key")
-            if (
-                key
-                and data[key.start_byte : key.end_byte].strip(b"\"'") == b"aria-activedescendant"
-            ):
-                return True
-            break
-        ancestor = parents.get(ancestor.id)
-        if ancestor is None:
-            break
-    if parent.type == "pair":
-        key = parent.child_by_field_name("key")
-        if key and key.id == node.id:
-            return True
-        return bool(
-            key
-            and data[key.start_byte : key.end_byte].strip(b"\"'")
-            in {
-                b"type",
-                b"visualColorAccessPath",
-                b"visualBorderColorAccessPath",
-                b"expression",
-                b"className",
-                b"staticClass",
-                b"rawName",
-            }
-        )
     if parent.type != "arguments":
         return False
     call = parents.get(parent.id)
@@ -186,104 +148,258 @@ def js_key_context(node, data: bytes, parents) -> bool:
     method = data[prop.start_byte : prop.end_byte]
     arguments = [c for c in parent.named_children if c.type != "comment"]
     index = next((i for i, c in enumerate(arguments) if c.id == node.id), -1)
-    raw = data[node.start_byte : node.end_byte].strip(b"\"'")
-    if method in {b"on", b"one", b"off"} and index == 1:
-        # jQuery's delegated selector follows the event name, not the first argument.
-        return bool(re.match(rb"(?:[a-z]+)?[.#][\w-]+(?:\s|[.#[:>+~,]|$)", raw))
-    if method in {b"log", b"debug", b"info", b"warn", b"error"} and index == 0:
-        obj = function.child_by_field_name("object")
-        if obj and data[obj.start_byte : obj.end_byte] == b"console" and len(arguments) > 1:
-            # A dotted label describing the following property is not a hostname.
-            label = re.fullmatch(rb"[A-Za-z_$][\w$]*((?:\.[A-Za-z_$][\w$]*)+)", raw)
-            following = data[arguments[1].start_byte : arguments[1].end_byte]
-            return bool(label and following.endswith(label[1]))
-    if method in {b"dispatch", b"broadcast"}:
-        return index == 1
-    if index != 0:
-        return False
-    if method in {b"get", b"getShallow"}:
-        return bool(
-            re.match(
-                rb"(?:emphasis|normal|label|itemStyle|lineStyle|areaStyle|axisLine|axisLabel|axisTick|splitLine|textStyle|crossStyle|handle|force|axisPointer|tooltip|pointer|series|name|breadcrumb|circular|rippleEffect|effect|title|option|outline)\.",
-                raw,
-            )
-        )
-    if method == b"for":
+    if method == b"for" and index == 0:
         obj = function.child_by_field_name("object")
         return bool(obj and data[obj.start_byte : obj.end_byte] == b"Symbol")
-    return method in {
-        b"$t",
-        b"t",
-        b"getModel",
-        b"on",
-        b"off",
-        b"trigger",
-        b"emit",
-        b"$on",
-        b"$off",
-        b"$emit",
-        b"addEventListener",
-        b"removeEventListener",
+    return index == 0 and method in {b"addEventListener", b"removeEventListener"}
+
+
+def js_diagnostic_context(node, data: bytes, parents) -> bool:
+    parent = parents.get(node.id)
+    if parent is None or parent.type != "arguments":
+        return False
+    call = parents.get(parent.id)
+    function = call.child_by_field_name("function") if call else None
+    obj = function.child_by_field_name("object") if function else None
+    return bool(obj and data[obj.start_byte : obj.end_byte] == b"console")
+
+
+def version_slots(component):
+    """A version index owns its keys, not the addresses in its records."""
+
+    def fields(obj):
+        return {
+            key.text.strip(b"\"'"): pair.child_by_field_name("value")
+            for pair in obj.named_children
+            if pair.type == "pair" and (key := pair.child_by_field_name("key")) is not None
+        }
+
+    entries = fields(component)
+    versions = entries.get(b"versions")
+    if versions is None or versions.type != "object" or versions.has_error:
+        return {}
+    pairs = [p for p in versions.named_children if p.type != "comment"]
+    if not pairs or any(p.type != "pair" for p in pairs):
+        return {}
+    records = fields(versions)
+    release = rb"\d+(?:\.\d+)+(?:[-+]?[a-zA-Z][\w.-]*)?"
+    if len(records) != len(pairs) or not all(re.fullmatch(release, k) for k in records):
+        return {}
+    slots = {p.child_by_field_name("key").id: "possible_version_key" for p in pairs}
+    aliases = entries.get(b"aliases")
+    targets = (
+        fields(aliases) if aliases and aliases.type == "object" and not aliases.has_error else {}
+    )
+    refs = [v for v in targets.values() if v.type == "string" and v.text[1:-1] in records]
+    # Both a link back into this table and repeated descriptor structure
+    # distinguish a release catalog from a bare IPv4-keyed routing table.
+    if (
+        refs
+        and len(records) > 1
+        and all(v.type == "object" for v in records.values())
+        and set.intersection(*(set(fields(v)) for v in records.values()))
+    ):
+        slots = dict.fromkeys(slots, "version_table_key")
+        slots.update((v.id, "version_table_reference") for v in refs)
+    return slots
+
+
+# A decoded string may itself be source code. Recognize typed declarations
+# before interpreting line-comment delimiters; quotes and block comments own
+# their contents. Only mark a host attached to a delimiter, not later URLs.
+SHADER_TYPE = r"(?:[biu]?vec[234]|mat[234]|float|sampler2D)"
+SHADER_DECL = re.compile(
+    r"(?:^|[;{}\n])\s*(?:(?:uniform|varying|const|in|out|attribute)\s+)*(?:"
+    + SHADER_TYPE
+    + r"\s+\w+|(?:\w+\s*:\s*)"
+    + SHADER_TYPE
+    + r")\s*[;=(\[]",
+    re.MULTILINE,
+)
+CODE_TOKEN = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|/\*[\s\S]*?(?:\*/|$)|//[^\r\n]*""")
+
+
+def embedded_delimiters(value):
+    if "//" not in value:
+        return set(), ()
+    comments = set()
+    if "\n" in value and SHADER_DECL.search(value):
+        for token in CODE_TOKEN.finditer(value):
+            if token[0].startswith("//"):
+                comments.add(token.start())
+                nested = re.match(r"//\s*(//)", token[0])
+                if nested:
+                    comments.add(token.start() + nested.start(1))
+    flags = []
+    if r"\//" in value:
+        prefix = "x" if value.lstrip().startswith(".") else ""
+        code = (prefix + value).encode("utf-8", errors="replace").decode("utf-8")
+        data = code.encode()
+        tree = Parser(Language(tree_sitter_javascript.language())).parse(data)
+        pos = Positions(code)
+        for match in re.finditer(rb"\\//([a-zA-Z]+)", data):
+            node = tree.root_node.descendant_for_byte_range(*match.span(1))
+            if node.type == "regex_flags" and not node.parent.has_error:
+                flags.append(
+                    (
+                        pos.character(node.start_byte) - len(prefix),
+                        pos.character(node.end_byte) - len(prefix),
+                    )
+                )
+    return comments, merged_spans(flags)
+
+
+def js_selector_context(node, data: bytes, parents) -> bool:
+    parent = parents.get(node.id)
+    if parent is None or parent.type != "arguments":
+        return False
+    arguments = [c for c in parent.named_children if c.type != "comment"]
+    if not arguments or arguments[0].id != node.id:
+        return False
+    call = parents.get(parent.id)
+    function = call.child_by_field_name("function") if call else None
+    if function is None:
+        return False
+    prop = function.child_by_field_name("property") or function
+    return data[prop.start_byte : prop.end_byte] in {
         b"querySelector",
         b"querySelectorAll",
         b"matches",
-        b"hasClass",
-        b"addClass",
-        b"removeClass",
         b"closest",
-        b"children",
-        b"Event",
-        b"ActiveXObject",
-        b"$watch",
+        b"$",
+        b"jQuery",
     }
 
 
-def syntax_spans(value: str, source: str) -> list[tuple[int, int]]:
-    """Exclude typed drawing/style syntax, not arbitrary unknown hostname suffixes."""
-    spans = []
-    if source not in {"JS_STRING", "JS_EXPRESSION", "HTML", "CSS"}:
-        return spans
+def merged_spans(spans):
+    merged = []
+    for a, b in sorted(spans):
+        if a == b:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+        else:
+            merged.append((a, b))
+    return tuple(merged)
 
-    def css(raw, offset):
-        # Keep comments and quoted values available to the domain extractor.
-        masked = CSS_TOKEN.sub(lambda m: " " * len(m[0]), raw)
-        spans.extend((offset + m.start(), offset + m.end()) for m in CSS_DIMENSION.finditer(masked))
-        for head in re.finditer(r"(?:^|(?<=[{};]))([^{};]+)\{", masked):
-            # Only selector tokens are excluded; attribute strings and URLs remain evidence.
-            for match in CSS_SELECTOR_HOST.finditer(head[1]):
-                spans.append(
-                    (offset + head.start(1) + match.start(), offset + head.start(1) + match.end())
+
+def contains(spans, left, right):
+    index = bisect_right(spans, (left, float("inf"))) - 1
+    return index >= 0 and right <= spans[index][1]
+
+
+@dataclass(frozen=True)
+class SourceContext:
+    syntax: tuple[tuple[int, int], ...] = ()
+    protected: tuple[tuple[int, int], ...] = ()
+    relative: tuple[tuple[int, int], ...] = ()
+
+    def mapped(self, mapping):
+        def move(spans):
+            return merged_spans((mapping[a][0], mapping[b - 1][1]) for a, b in spans if a < b)
+
+        return SourceContext(move(self.syntax), move(self.protected), move(self.relative))
+
+
+def css_context(raw: str, *, selector=False) -> SourceContext:
+    """Tokenize CSS before unescaping it; both roles share original coordinates."""
+    syntax, protected, relative, strings = [], [], [], []
+    lines = [0, *[m.end() for m in re.finditer(r"\r\n|[\n\r\f]", raw)]]
+
+    def offset(token):
+        return lines[token.source_line - 1] + token.source_column - 1
+
+    pending = [(tinycss2.parse_component_value_list(raw), len(raw))]
+    while pending:
+        tokens, limit = pending.pop()
+        for index, token in enumerate(tokens):
+            start = offset(token)
+            end = offset(tokens[index + 1]) if index + 1 < len(tokens) else limit
+            if token.type in {"string", "comment", "url"}:
+                protected.append((start, end))
+            if token.type == "string":
+                strings.append((start, end))
+            if token.type == "url" or (token.type == "function" and token.lower_name == "url"):
+                url = (
+                    token.value
+                    if token.type == "url"
+                    else tinycss2.serialize(token.arguments).strip().strip("\"'")
                 )
+                if not re.match(r"(?:[a-z][a-z0-9+.-]*:)?//", url, re.IGNORECASE):
+                    relative.append((start, end))
+            if token.type == "dimension":
+                syntax.append((start, end))
+            children = getattr(token, "content", None)
+            if children is None:
+                children = getattr(token, "arguments", None)
+            if children:
+                pending.append((children, max(start, end - 1)))
+    if selector:
+        syntax.append((0, len(raw)))
+    else:
+        rules = list(tinycss2.parse_stylesheet(raw))
+        while rules:
+            rule = rules.pop()
+            if rule.type == "qualified-rule" and rule.content:
+                syntax.append((offset(rule), offset(rule.content[0]) - 1))
+            elif rule.type == "at-rule" and rule.content:
+                rules.extend(tinycss2.parse_rule_list(rule.content))
+    syntax = merged_spans(syntax)
+    protected = [span for span in protected if span not in strings or not contains(syntax, *span)]
+    return SourceContext(syntax, merged_spans(protected), merged_spans(relative))
 
-    if source == "CSS" or (source in {"JS_STRING", "JS_EXPRESSION"} and "{" in value):
-        css(value, 0)
-    if source in {"JS_STRING", "JS_EXPRESSION"}:
-        spans.extend(match.span() for match in TIME_FORMAT.finditer(value))
-        for match in CSS_DIMENSION.finditer(value):
-            if match.span() == (0, len(value)) or (
-                value[max(0, match.start() - 1) : match.start()] == "["
-                and value[match.end() : match.end() + 1] == "]"
-            ):
-                spans.append(match.span())
+
+def language_context(value: str, source: str) -> SourceContext:
+    if source in {"CSS", "SELECTOR"}:
+        return css_context(value, selector=source == "SELECTOR")
+    spans, protected, relative = [], [], []
+    if source not in {"JS_STRING", "JS_EXPRESSION", "HTML"}:
+        return SourceContext()
     if "<" in value:
         markup = Markup(value)
+        if markup.broken:
+            markup.tags = []
+            markup.scripts = []
+            markup.comments = []
         for tag, _, a, b in markup.tags:
             for attr in ATTRIBUTE.finditer(value[a:b]):
                 start = a + attr.start(3)
                 if tag == "path" and attr[1].lower() == "d" and is_svg_path(attr[3]):
                     spans.append((start, a + attr.end(3)))
                 elif attr[1].lower() == "style":
-                    css(attr[3], start)
+                    raw, mapping = transformed(
+                        attr[3], OriginalSpans(start, len(attr[3])), ENTITIES, html.unescape
+                    )
+                    context = css_context(raw).mapped(mapping)
+                    spans.extend(context.syntax)
+                    protected.extend(context.protected)
+                    relative.extend(context.relative)
+                elif attr[1].lower() in {"class", "classname"}:
+                    spans.append((start, a + attr.end(3)))
+                elif attr[1].lower() in {"href", "src", "action", "poster", "data"}:
+                    if not re.match(
+                        r"^(?:(?:[a-z][a-z0-9+.-]*:)?//|mailto:)",
+                        html.unescape(attr[3]),
+                        re.IGNORECASE,
+                    ):
+                        spans.append((start, a + attr.end(3)))
+                elif attr[1].startswith((":", "@", "v-")):
+                    spans.extend(
+                        (start + left, start + right)
+                        for left, right in comment_code_spans(attr[3], expression=True)
+                    )
         for kind, a, b in markup.scripts:
             if kind == "css":
-                css(value[a:b], a)
-    merged = []
-    for a, b in sorted(spans):
-        if merged and a <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
-        else:
-            merged.append((a, b))
-    return merged
+                context = css_context(value[a:b]).mapped(OriginalSpans(a, b - a))
+                spans.extend(context.syntax)
+                protected.extend(context.protected)
+                relative.extend(context.relative)
+        for interpolation in re.finditer(r"\{\{(.*?)\}\}", value, re.DOTALL):
+            spans.extend(
+                (interpolation.start(1) + left, interpolation.start(1) + right)
+                for left, right in comment_code_spans(interpolation[1], expression=True)
+            )
+    return SourceContext(merged_spans(spans), merged_spans(protected), merged_spans(relative))
 
 
 def is_svg_path(value: str) -> bool:
@@ -337,11 +453,14 @@ class Mention:
     source: str
     method: str
     evidence: str
+    address_type: str = ""
+    category: str = "address"
+    reason: str = ""
 
 
 @lru_cache(maxsize=16384)
 def normalize(value: str) -> tuple[str, str, str] | None:
-    value = value.strip().rstrip(".").lower()
+    value = value.strip().lower()
     if len(value) > 253:
         return None
     try:
@@ -349,7 +468,11 @@ def normalize(value: str) -> tuple[str, str, str] | None:
     except ValueError:
         pass
     try:
-        value = idna.encode(value, uts46=True).decode()
+        value = idna.uts46_remap(value)
+        value = value.removesuffix(".")
+        if value.endswith("."):
+            return None
+        value = idna.encode(value).decode()
     except idna.IDNAError:
         return None
     if len(value) > 253:
@@ -371,6 +494,10 @@ class OriginalSpans:
     def __getitem__(self, index):
         if isinstance(index, slice):
             return ((self.start + i, self.start + i + 1) for i in range(*index.indices(self.size)))
+        if index < 0:
+            index += self.size
+        if not 0 <= index < self.size:
+            raise IndexError(index)
         return self.start + index, self.start + index + 1
 
 
@@ -469,13 +596,7 @@ def decoded(value: str, start: int, kind: str):
         )
     if kind == "html":
         value, spans = transformed(value, spans, ENTITIES, html.unescape)
-    # Decode one UTF-8 character at a time, not an entire percent-encoded run.
-    percent_chars = re.compile(
-        r"%(?:[cC][2-9a-fA-F]|[dD][0-9a-fA-F])(?:%[89aAbB][0-9a-fA-F])"
-        r"|%[eE][0-9a-fA-F](?:%[89aAbB][0-9a-fA-F]){2}"
-        r"|%[fF][0-4](?:%[89aAbB][0-9a-fA-F]){3}|%[0-9a-fA-F]{2}"
-    )
-    value, spans = transformed(value, spans, percent_chars, unquote)
+    value, spans = transformed(value, spans, PERCENT, unquote)
     return value, spans
 
 
@@ -488,21 +609,6 @@ def js_style_context(node, data: bytes, parents) -> bool:
     if parent is None:
         return False
     if parent.type == "pair":
-        key = parent.child_by_field_name("key")
-        if key and data[key.start_byte : key.end_byte].strip(b"\"'") in {
-            b"transition",
-            b"animation",
-            b"margin",
-            b"padding",
-            b"font",
-            b"fontSize",
-            b"lineHeight",
-            b"border",
-            b"boxShadow",
-            b"transform",
-            b"background",
-        }:
-            return True
         container = parents.get(parent.id)
         owner = parents.get(container.id) if container else None
         if owner and owner.type == "pair":
@@ -536,23 +642,130 @@ def host_pattern():
 
 
 def candidates(value: str, source: str):
+    # Comment delimiters are markup, not hostname hyphens. Mask only the
+    # candidate view; classification and evidence still receive the original.
+    if source == "HTML_COMMENT" and value.startswith("<!--"):
+        value = "    " + value[4:]
+        if value.endswith("-->"):
+            value = value[:-3] + "   "
     # Binary data URLs are opaque, not protocol-relative hosts inside an image/font.
     # Keep the exact string length so every retained candidate has original coordinates.
     value = BASE64_DATA.sub(lambda m: " " * len(m[0]), value)
+    url_hosts = []
+    ipv6_authorities = []
+    prefixes = list(re.finditer(r"(?:(?:https?|wss?)://|(?<![\w+/:\-])//)", value, re.IGNORECASE))
+    for index, match in enumerate(prefixes):
+        try:
+            limit = prefixes[index + 1].start() if index + 1 < len(prefixes) else len(value)
+            tail = re.compile(r"[^\s<>\"'`/\\?#]+").match(value, match.end(), limit)
+            if not tail:
+                continue
+            authority = tail[0].rstrip(")}> ,;")
+            if not authority.rsplit("@", 1)[-1].startswith("["):
+                authority = authority.rstrip("]")
+            host_token = authority.rsplit("@", 1)[-1]
+            if host_token.startswith("["):
+                host_token = re.split(r"[,;，；、)}]", host_token, maxsplit=1)[0]
+            else:
+                host_token = re.split(r"[,;，；、)}\[\]]", host_token, maxsplit=1)[0]
+            start = match.end() + authority.rfind("@") + 1
+            if host_token.count(":") >= 2 and re.match(r"\[|[0-9A-Fa-f]*:", host_token):
+                # Even a malformed IPv6 authority owns its contents. The generic
+                # pass must not turn a tail, scope ID or invalid port into a host.
+                ipv6_authorities.append((start, start + len(host_token)))
+                if not host_token.startswith("["):
+                    continue
+            parts = urlsplit("https://" + host_token)
+            host = (
+                host_token[1 : host_token.index("]")]
+                if host_token.startswith("[")
+                else host_token.split(":", 1)[0]
+            )
+        except ValueError:
+            continue
+        if not host:
+            continue
+        start += host_token.startswith("[")
+        end = start + len(host)
+        # In JS comments, // may be a nested comment delimiter, not an URL.
+        # Retain the indexed name without granting URL-authority semantics.
+        explicit = not (
+            source == "JS_COMMENT"
+            and match[0] == "//"
+            and value[max(0, match.start() - 1) : match.start()] not in {'"', "'", "`"}
+        )
+        try:
+            # urlsplit defers numeric/range validation until .port is read.
+            _ = parts.port
+            if host_token.startswith("[") and not re.fullmatch(
+                r"\[[^\]]+\](?::[0-9]*)?", host_token
+            ):
+                raise ValueError("invalid bracketed authority")
+        except ValueError:
+            explicit = "invalid_url_authority"
+        url_hosts.append((start, end, host, explicit))
+    for start, end, host, explicit in url_hosts:
+        yield host, start, end, explicit
+    # Address-labelled single names are review candidates, never confirmed hosts
+    # solely because a label preceded them. Keep offsets in the original view.
+    for match in re.finditer(
+        r"(?<![\w.-])(?:host(?:name)?|主机名?)[\s\"']*[:：=][\s\"'`]*"
+        r"(?P<name>[A-Za-z][A-Za-z0-9-]*)(?![\w.。．｡-]|://)",
+        value,
+        re.IGNORECASE,
+    ):
+        yield match["name"], match.start("name"), match.end("name"), False
+    consumed = 0
     for match in host_pattern().finditer(value):
         candidate, left, right, explicit = match[0], match.start(), match.end(), False
-        if source == "JS_COMMENT" and re.search(r"[\u3400-\u9fff]", candidate):
-            # Chinese prose can sit directly against a CSS class or JS property.
-            # Split only when the remainder is recognizable code, never an arbitrary IDN.
-            boundary = re.search(
-                r"[\u3400-\u9fff]((?:[.#][A-Za-z][A-Za-z0-9_-]*|[A-Za-z_$][A-Za-z0-9_$]*\.[A-Za-z_$][A-Za-z0-9_$]*))(?=[\u3400-\u9fff]|$)",
-                candidate,
-            )
-            if boundary:
-                candidate = boundary[1]
-                left, right, explicit = left + boundary.start(1), left + boundary.end(1), True
+        if left < consumed or contains(ipv6_authorities, left, right):
+            continue
+        if left and value[left - 1] == ":" and re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", candidate):
+            # A single colon can label an independent IPv4. With a multi-colon
+            # prefix, validate the entire mixed literal, never a shorter suffix.
+            start = left - 1
+            while start and value[start - 1] in "0123456789abcdefABCDEF:":
+                start -= 1
+            if value.count(":", start, left) >= 2:
+                scope = re.compile(r"%[\w.~-]+").match(value, right)
+                consumed = scope.end() if scope else right
+                literal = value[start:consumed]
+                if (
+                    (not start or not re.match(r"[\w.%-]", value[start - 1]))
+                    and value[consumed : consumed + 1] not in {":", "%"}
+                    and normalize(literal)
+                ):
+                    yield literal, start, consumed, False
+                continue
         # Never discard a legal IDN; an adjacent-prose heuristic may only add a candidate.
         yield candidate, left, right, explicit
+        # A citation's own URL can corroborate a publisher hostname glued to its
+        # title. A public suffix alone cannot distinguish this from code members.
+        if re.search(r"(?:\[\d+\]|\d+[、.])\s*$", value[max(0, left - 24) : left]):
+            citation = re.match(
+                r"[^\[\]<>\r\n]{0,600}\[(?:EB/OL|J/OL|R/OL|OL)\]"
+                r"(?:\(\d{4}(?:[.-]\d{1,2}){0,2}\)|"
+                r"\[\d{4}(?:[.-]\d{1,2}){0,2}\]|[.。\s])*"
+                r"https?://([^/\s<>\"'?#]+)",
+                value[right : right + 900],
+                re.IGNORECASE,
+            )
+            if citation:
+                cited = normalize(citation[1])
+                for boundary in re.finditer(r"[.。．｡]", candidate):
+                    prefix = candidate[: boundary.start()]
+                    norm = normalize(prefix)
+                    if (
+                        norm
+                        and cited
+                        and "." in norm[0]
+                        and public_suffix_allowed(norm[0])
+                        and cited[0] in {norm[0], "www." + norm[0]}
+                    ):
+                        yield prefix, left, left + boundary.start(), "citation_url_corroboration"
+        suffix = re.search(r"是(?:内部|内网|私有)?(?:主机|域名|服务器)", candidate)
+        if suffix and re.search(r"[.。．｡]", candidate[: suffix.start()]):
+            yield candidate[: suffix.start()], left, left + suffix.start(), False
         ascii_match = (
             ASCII_HOST.search(candidate) if re.search(r"[\u3400-\u9fff]", candidate) else None
         )
@@ -565,30 +778,6 @@ def candidates(value: str, source: str):
                 left + ascii_match.end(),
                 False,
             )
-    for match in URL.finditer(value):
-        try:
-            raw = match[0] if not match[0].startswith("//") else "https:" + match[0]
-            host = urlsplit(raw).hostname
-            # A webpack module id such as "//Fk" is not a protocol-relative hostname.
-            prefix = value[max(0, match.start() - 80) : match.start()].lower()
-            tail = prefix.rsplit(".replace(", 1)[-1].strip()
-            replacement = ".replace(" in prefix and tail.strip("'\"") == ""
-            if (
-                host
-                and not replacement
-                and (
-                    not match[0].startswith("//")
-                    or source != "JS_STRING"
-                    or "." in host
-                    or ":" in host
-                )
-            ):
-                # URLs to file-like hosts still have explicit hostname semantics.
-                relative = match[0].lower().find(host.lower())
-                if relative >= 0:
-                    yield host, match.start() + relative, match.start() + relative + len(host), True
-        except ValueError:
-            pass
 
 
 def extract(text: str, kind: str) -> list[Mention]:
@@ -597,6 +786,11 @@ def extract(text: str, kind: str) -> list[Mention]:
         kind = "html"
     positions = Positions(text)
     results = {}
+    comment_syntax = ()
+    ts_syntax_spans = ()
+    comment_unresolved = ()
+    comment_references = ()
+    regex_flags = ()
 
     def add(
         value,
@@ -605,145 +799,172 @@ def extract(text: str, kind: str) -> list[Mention]:
         method,
         expression=None,
         syntax_kind=None,
-        original_syntax=None,
+        original_context=None,
         key_context=False,
+        diagnostic=False,
+        joins=(),
+        markup_source=None,
+        identifier_context=False,
+        open_edges=(False, False),
+        version_role=None,
     ):
         # Only complete JS string values have path semantics; comments still scan verbatim.
         if source == "JS_STRING" and is_svg_path(value):
             return
-        syntax = (
-            original_syntax
-            if original_syntax is not None
-            else syntax_spans(value, syntax_kind or source)
-        )
-        syntax_starts = [a for a, _ in syntax]
-        for candidate, left, right, explicit in candidates(value, source):
-            syntax_left, syntax_right = (
-                (spans[left][0], spans[right - 1][1])
-                if original_syntax is not None
-                else (left, right)
-            )
-            interval = bisect_right(syntax_starts, syntax_left) - 1
-            if not explicit and interval >= 0 and syntax_right <= syntax[interval][1]:
-                continue
-            if explicit and source == "JS_COMMENT" and candidate.startswith((".", "#")):
-                left += 1
-                host = candidate[1:].lower()
-                registered, host_type = "", "syntax_candidate"
-            else:
-                norm = normalize(candidate)
-                if not norm or not spans or left == right:
+        owned_css = []
+        markup_value, markup_mapping = markup_source or (value, spans)
+        if syntax_kind not in {"CSS", "SELECTOR"} and "<" in markup_value:
+            markup = Markup(markup_value)
+            regions = [
+                (a + attr.start(3), a + attr.end(3), True)
+                for _, _, a, b in markup.tags
+                for attr in ATTRIBUTE.finditer(markup_value[a:b])
+                if attr[1].lower() == "style"
+            ]
+            regions.extend((a, b, False) for role, a, b in markup.scripts if role == "css")
+            for left, right, entities in regions:
+                if right <= left:
                     continue
-                host, registered, host_type = norm
-            if not explicit and (host.replace(".", "").isdigit() or host_type == "ip"):
-                continue
-            raw_left = spans[left][0]
-            raw_prefix = text[max(0, raw_left - 220) : raw_left]
-            if (
-                explicit
-                and source == "JS_STRING"
-                and "new URL(" in raw_prefix
-                and host in {"a", "b", "x", "xn--e1aybc"}
-            ):
-                host_type = "syntax_candidate"
-            if not explicit and (
-                host.rsplit(".", 1)[-1] in FILES or value[max(0, left - 1) : left] in {"/", "\\"}
-            ):
-                host_type = "file_candidate"
-            elif (
-                explicit
-                and source == "JS_COMMENT"
-                and (
-                    candidate.startswith((".", "#"))
-                    or re.fullmatch(r"[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*", candidate)
+                raw = markup_value[left:right]
+                mapping = MappedSpans()
+                mapping.append_slice(markup_mapping, left, right)
+                owned_css.append((mapping[0][0], mapping[len(mapping) - 1][1]))
+                if entities:
+                    raw, mapping = transformed(raw, mapping, ENTITIES, html.unescape)
+                css_roles = css_context(raw).mapped(mapping)
+                raw, mapping = transformed(
+                    raw, mapping, CSS_ESCAPES, lambda s: escape_value(s, True)
                 )
-            ):
-                host_type = "syntax_candidate"
-            elif (
+                raw, mapping = transformed(raw, mapping, PERCENT, unquote)
+                add(raw, mapping, source, "decoded", syntax_kind="CSS", original_context=css_roles)
+        owned_css = merged_spans(owned_css)
+        context = (
+            original_context
+            if original_context is not None
+            else language_context(value, syntax_kind or source).mapped(spans)
+        )
+        comment_spans = merged_spans(comment_code_spans(value)) if source == "HTML_COMMENT" else ()
+        inline_code = (
+            merged_spans((m.start(1), m.end(1)) for m in re.finditer(r"`([^`\r\n]+)`", value))
+            if source in {"JS_COMMENT", "HTML_COMMENT"}
+            else ()
+        )
+        comment_slashes, embedded_flags = (
+            embedded_delimiters(value) if source in {"JS_STRING", "JS_EXPRESSION"} else (set(), ())
+        )
+        for candidate, left, right, explicit in candidates(value, source):
+            norm = normalize(candidate)
+            if not norm or not spans or left == right:
+                continue
+            email_domain = (
                 not explicit
-                and source in {"JS_STRING", "HTML", "HTML_COMMENT"}
-                and ".replace(" in value[max(0, left - 80) : left].lower()
-                and "//" in value[max(0, left - 12) : left]
+                and value[max(0, left - 1) : left] == "@"
+                and not norm[0].rsplit(".", 1)[-1].isdigit()
+                and bool(re.search(r"(?<![\w.+-])[\w+-]+(?:\.[\w+-]+)*@$", value[:left]))
+            )
+            explicit = explicit or email_domain
+            host, registered, address_type = norm
+            a, b = expression or (spans[left][0], spans[right - 1][1])
+            owned_index = bisect_right(owned_css, (a, float("inf"))) - 1
+            if (
+                owned_index >= 0
+                and a < owned_css[owned_index][1]
+                or owned_index + 1 < len(owned_css)
+                and owned_css[owned_index + 1][0] < b
             ):
                 continue
-            elif not explicit and (
-                key_context
-                or source in {"JS_STRING", "JS_EXPRESSION", "CSS"}
-                and (
-                    BOOTSTRAP_KEY.fullmatch(candidate)
-                    or value[max(0, left - 1) : left] == "$"
-                    and candidate.startswith("vuetify.")
-                    or value[max(0, left - 7) : left].lower() == "progid:"
+            # A numeric sentence ending and the next capitalized word can meet
+            # only because two literals were joined. No particular word is banned.
+            join_index = bisect_right(joins, left)
+            join = joins[join_index] if join_index < len(joins) else right
+            sentence_join = (
+                join < right
+                and value[join - 1] == "."
+                and value[left : join - 1].isdecimal()
+                and value[join : join + 1].isupper()
+                and right < len(value)
+                and value[right].isspace()
+                and left > 0
+                and value[left - 1].isspace()
+            )
+            decision = classify(
+                explicit=explicit,
+                source=source,
+                public_name=public_suffix_allowed(host),
+                typed_syntax=contains(context.syntax, a, b) or key_context,
+                protected_text=contains(context.protected, a, b),
+                comment_code=contains(comment_spans, left, right) or contains(comment_syntax, a, b),
+                diagnostic_unknown=diagnostic and not public_suffix_allowed(host),
+                sentence_join=sentence_join,
+                file_reference=contains(context.relative, a, b)
+                or (
+                    value[max(0, left - 1) : left] in {"/", "\\"}
+                    and not (source == "JS_COMMENT" and value[max(0, left - 2) : left] == "//")
                 )
+                or bool(re.search(r"sourceMappingURL\s*=\s*$", value[:left])),
+                ip_literal=address_type == "ip",
+            )
+            if explicit == "invalid_url_authority":
+                decision = type(decision)("ambiguous", "invalid_url_authority")
+            elif contains(regex_flags, a, b) or contains(embedded_flags, left, right):
+                decision = type(decision)("syntax", "regex_flags")
+            elif (
+                explicit
+                and left - 2 in comment_slashes
+                and value[left - 3 : left - 2] != ":"
+                and value[right : right + 1] not in {"/", ":", "?", "#"}
             ):
-                host_type = "syntax_candidate"
-            elif not explicit and not registered:
-                prefix = value[max(0, left - 40) : left].lower()
+                decision = type(decision)("ambiguous", "embedded_line_comment")
+            elif version_role and left == 0 and right == len(value) and address_type == "ip":
+                decision = type(decision)(
+                    "ambiguous" if version_role == "possible_version_key" else "syntax",
+                    version_role,
+                )
+            elif email_domain:
+                decision = type(decision)("address", "email_domain")
+            elif explicit == "citation_url_corroboration":
+                decision = type(decision)("address", "citation_url_corroboration")
+            if not explicit:
+                if address_type == "single_label" and decision.category == "address":
+                    decision = type(decision)("ambiguous", "labelled_single_host_candidate")
+                if decision.category == "syntax" and contains(ts_syntax_spans, a, b):
+                    decision = type(decision)("syntax", "typed_comment_expression")
+                decision = text_role(value, left, right) or decision
+                if decision.category in {"address", "ambiguous"} and contains(
+                    comment_unresolved, a, b
+                ):
+                    decision = type(decision)("ambiguous", "incomplete_comment_code")
                 if (
-                    VERSION.fullmatch(candidate)
-                    or SCIENTIFIC_NUMBER.fullmatch(candidate)
-                    or re.fullmatch(r"vol\.[0-9]+", candidate, re.IGNORECASE)
-                    or source == "JS_COMMENT"
-                    and prefix.rstrip().endswith("thx")
-                    or source
-                    in {"JS", "JS_STRING", "JS_EXPRESSION", "CSS", "JS_COMMENT", "HTML_COMMENT"}
+                    decision.category in {"address", "ambiguous"}
+                    and public_suffix_allowed(host)
                     and (
-                        re.fullmatch(
-                            r"(?:Symbol|Object|Array|JSON|Math|Date|RegExp|Promise|Reflect|console|KeyboardEvent|this|self|document|window|location|el|store|data|React|jQuery|Microsoft|MouseEvent|DOMNode|sessionStorage|process|moment|fecha|AMap|CSS|props|modifier|arrow|itemStyle|lineStyle|emphasis|visualMap|controlStyle|item|settings|Events|config|pointer|general|series|label|attrs|query|res)(?:\.[A-Za-z_$][\w$]*)+",
-                            candidate,
-                        )
-                        or re.match(r"\s*\(", value[right:])
-                        or candidate.startswith(("DXImageTransform.Microsoft.", "v-"))
-                        or value[max(0, left - 1) : left] in {"$", "@"}
-                        or re.fullmatch(r"resource\.[A-Z][A-Za-z]+", candidate)
-                        or re.fullmatch(r"[A-Z][A-Za-z]+Res\.data(?:\.[A-Za-z]+)+", candidate)
-                        or re.fullmatch(
-                            r"(?:click|keydown|keyup|mouseup|mousedown|input)\.(?:dismiss|mask)",
-                            candidate,
-                        )
-                        or re.fullmatch(r"(?:HHmmss\.S+|IE[0-9]+\.0)", candidate)
-                        or BOOTSTRAP_KEY.fullmatch(candidate)
+                        (identifier_context and ASCII_HOST.fullmatch(value))
+                        or contains(comment_references, a, b)
+                        or contains(inline_code, left, right)
                     )
                 ):
-                    host_type = "syntax_candidate"
-                elif (
-                    candidate in {"e.g", "i.e"}
-                    or re.fullmatch(r"[12][0-9]{3}\.(?:the|The)", candidate)
-                    or (
-                        any(c in candidate for c in ".。．｡")
-                        and len(re.findall(r"[\u3040-\u30ff\u3400-\u9fff]", candidate)) >= 6
-                    )
-                    or ("。" in candidate and len(re.findall(r"[\u3400-\u9fff]", candidate)) >= 5)
-                    or re.fullmatch(r"[0-9]+[．｡][\u3400-\u9fff\d-]+", candidate)
-                    or re.fullmatch(r"[0-9]+\.[\u3400-\u9fff\d-]{2,}", candidate)
-                    or (
-                        re.search(r"[\u3400-\u9fff]", candidate)
-                        and re.search(r"\.[0-9]+$", candidate)
-                    )
-                ):
-                    host_type = "prose_candidate"
-            if not explicit and source in {"HTML", "HTML_COMMENT", "JS_STRING"}:
-                prefix = value[max(0, left - 200) : left]
-                if re.search(
-                    r"""(?:v-[\w-]+|:[\w-]+|@[\w-]+)=(?:"[^"]*|'[^']*)$""", prefix
-                ) or re.search(r"\{\{[^{}]*$", prefix):
-                    host_type = "syntax_candidate"
-                if re.search(r'(?:class|className)=["\'][^"\']*$', prefix) and (
-                    CSS_DIMENSION.fullmatch(candidate)
-                    or re.fullmatch(r"(?:[a-z]+-)+[0-9]+\.[0-9]+", candidate)
-                ):
-                    host_type = "syntax_candidate"
+                    decision = type(decision)("ambiguous", "code_reference_or_hostname")
                 if (
-                    not registered
-                    and "编号" in prefix[-40:]
-                    and re.fullmatch(r"[0-9]+[a-zA-Z](?:\.[0-9]+[a-zA-Z])+", candidate)
+                    decision.category in {"address", "ambiguous"}
+                    and public_suffix_allowed(host)
+                    and not contains(context.protected, a, b)
+                    and MIME.guess_type(candidate, strict=False)[0]
                 ):
-                    host_type = "prose_candidate"
-                if re.search(r"""\bon\w+=["']?$""", prefix, re.IGNORECASE) and re.match(
-                    r"\s*\(", value[right:]
-                ):
-                    host_type = "syntax_candidate"
-            a, b = expression or (spans[left][0], spans[right - 1][1])
+                    decision = type(decision)("ambiguous", "filename_or_hostname")
+            if decision.category in {"address", "ambiguous"} and (
+                (open_edges[0] and not re.search(r"[/?:#]", value[:left]))
+                or (open_edges[1] and right == len(value))
+            ):
+                decision = type(decision)("ambiguous", "incomplete_hostname_expression")
+            host_type = (
+                address_type if decision.category == "address" else decision.category + "_candidate"
+            )
+            if (
+                address_type != "ip"
+                and not public_suffix_allowed(host)
+                and decision.category in {"address", "ambiguous"}
+            ):
+                host_type = "nonpublic_candidate"
             line, column = positions.locate(a)
             item = Mention(
                 host,
@@ -756,22 +977,33 @@ def extract(text: str, kind: str) -> list[Mention]:
                 source,
                 method,
                 text[max(0, a - 80) : min(len(text), b + 80)],
+                address_type,
+                decision.category,
+                decision.reason,
             )
             key = (host, a, b, source)
-            if key not in results or explicit:
+            if key not in results or (explicit and results[key].reason != "url_authority"):
                 results[key] = item
 
     def scan(
-        raw, start, source, token_kind="text", method="raw", syntax_kind=None, key_context=False
+        raw,
+        start,
+        source,
+        token_kind="text",
+        method="raw",
+        syntax_kind=None,
+        key_context=False,
+        diagnostic=False,
+        open_edges=(False, False),
     ):
         # A JS comment delimiter is not a protocol-relative URL prefix.
         if source == "JS_COMMENT" and raw.startswith("//"):
             raw, start = raw[2:], start + 2
         value, spans = decoded(raw, start, token_kind)
         # Parse attribute boundaries before entity decoding can introduce literal quotes.
-        original_syntax = (
-            [(start + a, start + b) for a, b in syntax_spans(raw, "HTML")]
-            if source == "HTML"
+        original_context = (
+            language_context(raw, syntax_kind or source).mapped(OriginalSpans(start, len(raw)))
+            if source == "HTML" or token_kind == "css"
             else None
         )
         add(
@@ -780,8 +1012,11 @@ def extract(text: str, kind: str) -> list[Mention]:
             source,
             method if value == raw else "decoded",
             syntax_kind=syntax_kind,
-            original_syntax=original_syntax,
+            original_context=original_context,
             key_context=key_context,
+            diagnostic=diagnostic,
+            open_edges=open_edges,
+            markup_source=(raw, OriginalSpans(start, len(raw))) if source == "HTML" else None,
         )
 
     excluded, regions = [], []
@@ -829,7 +1064,36 @@ def extract(text: str, kind: str) -> list[Mention]:
                     ENTITIES,
                     html.unescape,
                 )
-                for mention in extract(attribute, "js"):
+                # Keep the outer occurrence as syntax/ambiguous evidence, never
+                # let HTML text classification override the event's JS role.
+                event_mentions = extract(attribute, "js")
+                event_roles = {(m.host, m.start, m.end): m for m in event_mentions}
+                event_tree = Parser(Language(tree_sitter_javascript.language())).parse(
+                    attribute.encode()
+                )
+                for mention in extract(attribute, "text"):
+                    parsed = event_roles.get((mention.host, mention.start, mention.end))
+                    start, end = mapping[mention.start][0], mapping[mention.end - 1][1]
+                    line, column = positions.locate(start)
+                    category = "ambiguous" if event_tree.root_node.has_error else "syntax"
+                    owned = parsed or replace(
+                        mention,
+                        category=category,
+                        host_type=category + "_candidate",
+                        reason="event_attribute_role",
+                    )
+                    moved = replace(
+                        owned,
+                        start=start,
+                        end=end,
+                        line=line,
+                        column=column,
+                        source="HTML_EVENT" if parsed else "HTML",
+                        evidence=text[max(0, start - 80) : min(len(text), end + 80)],
+                    )
+                    results[(moved.host, start, end, moved.source)] = moved
+                excluded.append((a + match.start(2), a + match.end(2)))
+                for mention in event_mentions:
                     start, end = mapping[mention.start][0], mapping[mention.end - 1][1]
                     line, column = positions.locate(start)
                     moved = replace(
@@ -847,13 +1111,44 @@ def extract(text: str, kind: str) -> list[Mention]:
         tree = Parser(Language(tree_sitter_javascript.language())).parse(data)
         constants = {}
         parents = {}
+        scopes = {}
+        members = {}
+        comments = []
         style_contexts = {}
         key_contexts = {}
+        diagnostic_contexts = {}
+        selector_contexts = {}
+        version_roles = {}
+        flag_spans = []
         analysis = [(tree.root_node, False)]
         while analysis:
             node, visited = analysis.pop()
             if not visited:
                 parent = parents.get(node.id)
+                scopes[node.id] = (
+                    node.id
+                    if node.type in {"program", "statement_block"}
+                    else scopes[parent.id]
+                    if parent
+                    else node.id
+                )
+                if node.type == "member_expression" and not node.has_error:
+                    raw_member = data[node.start_byte : node.end_byte].decode("utf-8")
+                    if re.fullmatch(r"[\w$]+(?:\.[\w$]+)+", raw_member):
+                        members.setdefault(scopes[node.id], set()).add(raw_member)
+                if node.type == "comment":
+                    comments.append(node)
+                if node.type == "regex_flags" and not parent.has_error:
+                    flag_spans.append(
+                        (positions.character(node.start_byte), positions.character(node.end_byte))
+                    )
+                if (
+                    node.type == "pair"
+                    and (key := node.child_by_field_name("key"))
+                    and key.text.strip(b"\"'") == b"versions"
+                    and parent.type == "object"
+                ):
+                    version_roles.update(version_slots(parent))
                 style_contexts[node.id] = (
                     style_contexts[parent.id]
                     if parent and parent.type in {"binary_expression", "parenthesized_expression"}
@@ -863,6 +1158,16 @@ def extract(text: str, kind: str) -> list[Mention]:
                     key_contexts[parent.id]
                     if parent and parent.type in {"binary_expression", "parenthesized_expression"}
                     else js_key_context(node, data, parents)
+                )
+                diagnostic_contexts[node.id] = (
+                    diagnostic_contexts[parent.id]
+                    if parent and parent.type in {"binary_expression", "parenthesized_expression"}
+                    else js_diagnostic_context(node, data, parents)
+                )
+                selector_contexts[node.id] = (
+                    selector_contexts[parent.id]
+                    if parent and parent.type in {"binary_expression", "parenthesized_expression"}
+                    else js_selector_context(node, data, parents)
                 )
                 if node.type == "comment":
                     regions.append(
@@ -896,6 +1201,26 @@ def extract(text: str, kind: str) -> list[Mention]:
                     and constants[right.id]
                 )
             constants[node.id] = constant
+        regex_flags = merged_spans(flag_spans)
+        references = []
+        for node in comments:
+            start, end = positions.character(node.start_byte), positions.character(node.end_byte)
+            raw = text[start:end]
+            for match in ASCII_HOST.finditer(raw):
+                # Local exact-case evidence only downgrades an occurrence; it
+                # never excludes it or propagates across lexical blocks/files.
+                if match[0] in members.get(scopes[node.id], ()):
+                    before = raw[: match.start()]
+                    if re.search(r"(?:https?|wss?)://$", before, re.IGNORECASE):
+                        continue
+                    if re.search(
+                        r"(?:\b(?:domain|hostname|host|website|example)\b|域名|主机|网址|示例)[^.;\n]*$",
+                        before,
+                        re.IGNORECASE,
+                    ):
+                        continue
+                    references.append((start + match.start(), start + match.end()))
+        comment_references = merged_spans(references)
         stack = [tree.root_node]
         while stack:
             node = stack.pop()
@@ -914,21 +1239,34 @@ def extract(text: str, kind: str) -> list[Mention]:
                     c.type == "template_substitution" for c in node.named_children
                 ):
                     value, spans = decoded(text[a + 1 : b - 1], a + 1, "js")
-                    # Entity decoding inside markup strings must not change quote boundaries.
-                    original_syntax = None
+                    role = (
+                        "CSS"
+                        if style_contexts[node.id]
+                        else ("SELECTOR" if selector_contexts[node.id] else "JS_STRING")
+                    )
+                    original_context = language_context(value, role).mapped(spans)
+                    markup_source = (value, spans)
+                    if role == "CSS":
+                        value, spans = transformed(
+                            value, spans, CSS_ESCAPES, lambda raw: escape_value(raw, True)
+                        )
                     if "<" in value:
-                        original_syntax = [
-                            (spans[left][0], spans[right - 1][1])
-                            for left, right in syntax_spans(value, "HTML")
-                        ]
+                        value, spans = transformed(value, spans, ENTITIES, html.unescape)
                     add(
                         value,
                         spans,
                         "JS_STRING",
                         "js_decode" if value == text[a + 1 : b - 1] else "decoded",
-                        syntax_kind="CSS" if style_contexts[node.id] else None,
-                        original_syntax=original_syntax,
+                        syntax_kind="CSS"
+                        if style_contexts[node.id]
+                        else ("SELECTOR" if selector_contexts[node.id] else None),
+                        original_context=original_context,
                         key_context=key_contexts[node.id],
+                        diagnostic=diagnostic_contexts[node.id],
+                        markup_source=markup_source,
+                        identifier_context=js_identifier_context(node, data, parents),
+                        open_edges=js_open_edges(node, data, parents),
+                        version_role=version_roles.get(node.id),
                     )
                 else:
                     left = a + 1
@@ -942,6 +1280,9 @@ def extract(text: str, kind: str) -> list[Mention]:
                                 "js",
                                 "js_decode",
                                 syntax_kind="CSS" if style_contexts[node.id] else None,
+                                key_context=key_contexts[node.id],
+                                diagnostic=diagnostic_contexts[node.id],
+                                open_edges=(left != a + 1, True),
                             )
                             left = positions.character(child.end_byte)
                     scan(
@@ -952,12 +1293,16 @@ def extract(text: str, kind: str) -> list[Mention]:
                         "js_decode",
                         syntax_kind="CSS" if style_contexts[node.id] else None,
                         key_context=key_contexts[node.id],
+                        diagnostic=diagnostic_contexts[node.id],
+                        open_edges=(left != a + 1, js_open_edges(node, data, parents)[1]),
                     )
                     stack.extend(reversed(node.named_children))
                 continue
             if node.type == "binary_expression" and constants[node.id]:
                 pending, pieces, valid = [node], [], True
+                mapping = MappedSpans()
                 literals = []
+                joins = []
                 while pending and valid:
                     current = pending.pop()
                     if current.type == "parenthesized_expression":
@@ -985,9 +1330,12 @@ def extract(text: str, kind: str) -> list[Mention]:
                         )
                     ):
                         literals.append(current)
-                        pieces.append(
-                            js_decode(data[current.start_byte + 1 : current.end_byte - 1].decode())
-                        )
+                        left = positions.character(current.start_byte) + 1
+                        right = positions.character(current.end_byte) - 1
+                        piece, spans = decoded(text[left:right], left, "js")
+                        joins.append(len(mapping))
+                        pieces.append(piece)
+                        mapping.append_slice(spans, 0, len(piece))
                     else:
                         valid = False
                 if valid:
@@ -996,19 +1344,91 @@ def extract(text: str, kind: str) -> list[Mention]:
                         # The path owns its fragments, but comments are scanned separately.
                         excluded.append((a, b))
                         continue
+                    role = (
+                        "CSS"
+                        if style_contexts[node.id]
+                        else ("SELECTOR" if selector_contexts[node.id] else "JS_EXPRESSION")
+                    )
+                    context = language_context(value, role).mapped(mapping)
+                    if role == "CSS":
+                        value, mapping = transformed(
+                            value, mapping, CSS_ESCAPES, lambda raw: escape_value(raw, True)
+                        )
                     add(
                         value,
-                        [(a, b)] * len(value),
+                        mapping,
                         "JS_EXPRESSION",
                         "concat",
-                        (a, b),
-                        syntax_kind="CSS" if style_contexts[node.id] else None,
+                        None,
+                        syntax_kind="CSS"
+                        if style_contexts[node.id]
+                        else ("SELECTOR" if selector_contexts[node.id] else None),
                         key_context=key_contexts[node.id],
+                        diagnostic=diagnostic_contexts[node.id],
+                        joins=joins if role != "CSS" else (),
+                        original_context=context,
+                        identifier_context=js_identifier_context(node, data, parents),
+                        open_edges=js_open_edges(node, data, parents),
                     )
                     # The complete expression owns its nested concatenations; scan literals only.
                     stack.extend(reversed(literals))
                     continue
             stack.extend(reversed(node.named_children))
+
+    if kind == "js":
+        blocks = []
+        for node in sorted(comments, key=lambda n: n.start_byte):
+            a, b = positions.character(node.start_byte), positions.character(node.end_byte)
+            parent = parents.get(node.id)
+            container = (
+                "array" if parent and parent.type == "array" and not parent.has_error else None
+            )
+            if (
+                blocks
+                and text[a:b].startswith("//")
+                and text[blocks[-1][0] : blocks[-1][1]].startswith("//")
+                and blocks[-1][2] == container
+                and not text[blocks[-1][1] : a].strip()
+            ):
+                blocks[-1] = (blocks[-1][0], b, container)
+            else:
+                blocks.append((a, b, container))
+        complete_blocks = {(a, b) for a, b, _ in blocks}
+        comment_syntax = merged_spans(
+            [
+                (a + left, a + right)
+                for a, b, container in blocks
+                for left, right in comment_code_spans(text[a:b], container=container)
+            ]
+            + [
+                (positions.character(left), positions.character(right))
+                for node in comments
+                if (positions.character(node.start_byte), positions.character(node.end_byte))
+                in complete_blocks
+                for left, right in bound_comment_arguments(node, data)
+            ]
+        )
+        comment_unresolved = merged_spans(
+            (a + left, a + right)
+            for a, b, _ in blocks
+            for left, right in unresolved_comment_members(text[a:b])
+        )
+
+        from .syntax import locate_ts_comment_segments
+
+        ts_syntax_spans = merged_spans(
+            span
+            for segment in locate_ts_comment_segments(text, tree.root_node)
+            if segment.is_valid
+            for span in segment.all_member_spans
+        )
+        if ts_syntax_spans:
+            comment_syntax = merged_spans(comment_syntax + ts_syntax_spans)
+            comment_unresolved = merged_spans(
+                (s, e)
+                for s, e in comment_unresolved
+                if not any(ts_s <= s and e <= ts_e for ts_s, ts_e in ts_syntax_spans)
+            )
 
     # Interval sweep: no per-candidate full-result relabeling or prefix decoding.
     for a, b, source, token_kind in regions:
@@ -1030,16 +1450,14 @@ def extract(text: str, kind: str) -> list[Mention]:
             text[cursor:], cursor, kind.upper(), kind if kind in {"html", "json", "css"} else "text"
         )
 
-    # Within each host, discard enclosing duplicate passes using a suffix minimum.
-    groups = {}
+    # Only identical positions may be merged. A concatenation enclosing a
+    # comment is different evidence, even when both mention the same host.
+    unique = {}
     for item in results.values():
-        groups.setdefault(item.host, []).append(item)
-    unique = []
-    for group in groups.values():
-        group.sort(key=lambda m: (m.start, m.end, 0 if m.method == "raw" else 1))
-        nearest = float("inf")
-        for item in reversed(group):
-            if item.end < nearest:
-                unique.append(item)
-            nearest = min(nearest, item.end)
-    return sorted(unique, key=lambda m: (m.start, m.host, m.method))
+        key = (item.host, item.start, item.end)
+        previous = unique.get(key)
+        if previous is None or (
+            item.reason == "url_authority" and previous.reason != "url_authority"
+        ):
+            unique[key] = item
+    return sorted(unique.values(), key=lambda m: (m.start, m.host, m.method))

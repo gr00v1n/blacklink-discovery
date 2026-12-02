@@ -7,8 +7,12 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
+import tree_sitter_javascript
 from curl_cffi.requests.exceptions import RequestException
+from tree_sitter import Language, Parser
 
+from .browser_policy import receipt
+from .extract import ESCAPES, escape_value
 from .markup import Markup
 from .static_http import (
     DEFAULT_FINGERPRINTS,
@@ -17,10 +21,70 @@ from .static_http import (
     validate_fingerprints,
 )
 from .store import Store
-from .text import decode_body
+from .text import Positions, decode_body
 from .urls import authorized, canonical_url, non_text_response, non_text_url
 
 ASSET = re.compile(r"\.(?:m?js|css|json|map)(?:$|\?)", re.IGNORECASE)
+
+
+def javascript_urls(text: str):
+    """Recover whole HTTP(S) literal expressions, without executing JavaScript.
+
+    Dynamic concatenations/templates must not enqueue their literal prefix.
+    Percent escapes belong to the URL, not the JavaScript decoding layer.
+    """
+    data = text.encode("utf-8")
+    root = Parser(Language(tree_sitter_javascript.language())).parse(data).root_node
+    positions = Positions(text)
+    values = {}
+    pending = [(root, False)]
+    while pending:
+        node, visited = pending.pop()
+        if not visited:
+            pending.append((node, True))
+            pending.extend((child, False) for child in node.named_children)
+            continue
+        value = None
+        if not node.has_error:
+            if node.type == "string" or (
+                node.type == "template_string"
+                and not any(c.type == "template_substitution" for c in node.named_children)
+            ):
+                raw = data[node.start_byte + 1 : node.end_byte - 1].decode("utf-8")
+                value = ESCAPES.sub(lambda m: escape_value(m[0]), raw)
+            elif node.type == "parenthesized_expression":
+                children = [c for c in node.named_children if c.type != "comment"]
+                if len(children) == 1:
+                    value = values.get(children[0].id)
+            elif node.type == "binary_expression":
+                operator = node.child_by_field_name("operator")
+                left = node.child_by_field_name("left")
+                right = node.child_by_field_name("right")
+                if operator and operator.text == b"+" and left and right:
+                    a, b = values.get(left.id), values.get(right.id)
+                    if a is not None and b is not None:
+                        value = a + b
+        for child in node.named_children:
+            values.pop(child.id, None)
+        if value is not None:
+            values[node.id] = value
+        parent = node.parent
+        if parent and parent.type in {
+            "binary_expression",
+            "parenthesized_expression",
+            "template_substitution",
+        }:
+            continue
+        if (
+            value
+            and re.match(r"^(?:https?:)?//", value, re.IGNORECASE)
+            and not re.search(r"[\s<>`{}]", value)
+        ):
+            yield (
+                value,
+                positions.character(node.start_byte),
+                positions.character(node.end_byte),
+            )
 
 
 def clean_url(base: str, value: str) -> str | None:
@@ -34,9 +98,12 @@ def kind_for(url: str, mime: str, prefix: bytes = b"") -> str:
     if non_text_response(url, mime, prefix):
         return "binary"
     path, mime = urlsplit(url).path.lower(), mime.lower()
+    # SPA fallback responses keep their HTML semantics even at asset URLs.
+    if "html" in mime:
+        return "html"
     if "javascript" in mime or path.endswith((".js", ".mjs", ".cjs")):
         return "js"
-    if "html" in mime or path.endswith((".html", ".htm")):
+    if path.endswith((".html", ".htm")):
         return "html"
     if "css" in mime or path.endswith(".css"):
         return "css"
@@ -75,6 +142,11 @@ def references(text: str, url: str, kind: str):
             if script_kind == "js":
                 for child, asset, relation, start, end in references(text[a:b], base, "js"):
                     yield child, asset, relation, a + start, a + end
+    if kind == "js":
+        for value, start, end in javascript_urls(text):
+            child = clean_url(url, value)
+            if child:
+                yield child, bool(ASSET.search(child)), "js_url_literal", start, end
     if kind in {"js", "css"}:
         patterns = [
             r"sourceMappingURL\s*=\s*([^\s*]+)",
@@ -211,7 +283,11 @@ def process(
             state = "pending" if permitted else "skipped_scope"
             if non_text_url(child):
                 state = "skipped_type"
-            if permitted and not asset and depth >= max_depth:
+            # Boundary pages may load assets, and real assets may load dependencies.
+            # HTML received beyond that boundary must not restart asset expansion.
+            if permitted and (
+                (not asset and depth >= max_depth) or (kind == "html" and depth > max_depth)
+            ):
                 state = "skipped_depth" if state == "pending" else state
             if queue_references:
                 enqueue(
@@ -273,9 +349,21 @@ def process(
                     parent_resource_id=resource_id,
                     collector="source_map",
                 )
-                store.edge(
-                    run, site, url, derived, "source_map_content", parent_resource_id=resource_id
-                )
+                if (
+                    collector != "katana"
+                    or not store.db.execute(
+                        "SELECT 1 FROM edges WHERE parent_resource_id=? AND child=? AND relation='source_map_content'",
+                        (resource_id, derived),
+                    ).fetchone()
+                ):
+                    store.edge(
+                        run,
+                        site,
+                        url,
+                        derived,
+                        "source_map_content",
+                        parent_resource_id=resource_id,
+                    )
     return resource_id
 
 
@@ -450,6 +538,18 @@ def crawl(
                         "UPDATE static_requests SET resource_id=? WHERE id=?",
                         (received, request_id),
                     )
+                    if response.status_code == 200 and kind == "html":
+                        rule = receipt(
+                            response.headers,
+                            body,
+                            text,
+                            decode_warning,
+                            http_version=getattr(response, "http_version", None),
+                        )
+                        if rule:
+                            store.db.execute(
+                                "INSERT INTO browser_receipts VALUES(?,?)", (request_id, rule)
+                            )
                     store.db.commit()
                     progress(store, run, "response_parse", url)
                     process(
@@ -532,6 +632,103 @@ def progress(store, run, phase, detail=""):
         "INSERT INTO run_events(run_id,event,detail) VALUES(?,?,?)", (run, phase, detail)
     )
     store.db.commit()
+
+
+def import_katana_frontier(store, stream, site, run, depth, external_assets):
+    """Import a single seed's snapshot. Only reachable records authorize more requests."""
+    from collections import defaultdict, deque
+
+    records = defaultdict(list)
+    children = defaultdict(set)
+    body_urls = set()
+    for number, line in enumerate(stream, 1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+            req = item["request"]
+            url = canonical_url(req["endpoint"])
+            if req.get("source"):
+                parent = canonical_url(req["source"])
+                children[parent].add(url)
+                if not store.db.execute(
+                    "SELECT 1 FROM edges WHERE run_id=? AND site=? AND parent=? AND child=? AND relation='katana_reference'",
+                    (run, site, parent, url),
+                ).fetchone():
+                    store.edge(run, site, parent, url, "katana_reference")
+            resp = item.get("response") or {}
+            text = resp.get("body")
+            mime = next(
+                (
+                    v
+                    for k, v in resp.get("headers", {}).items()
+                    if k.lower().replace("_", "-") == "content-type"
+                ),
+                "",
+            )
+            body = text.encode() if isinstance(text, str) else b""
+            status = resp.get("status_code", 0)
+            if not body.strip() or non_text_response(url, mime, body[:16]):
+                store.save(
+                    run,
+                    site,
+                    url + "#observed-url",
+                    url.encode(),
+                    url,
+                    "katana_url",
+                    status,
+                    collector="katana_url",
+                )
+                continue
+            kind = kind_for(url, mime)
+            error = item.get("error") or ("" if 200 <= status < 400 else f"HTTP {status}")
+            rid = process(
+                store,
+                run,
+                site,
+                url,
+                body,
+                text,
+                kind,
+                0,
+                depth,
+                external_assets,
+                status,
+                expand=not error,
+                collector="katana",
+                encoding="upstream decoded",
+                error=error,
+                queue_references=False,
+            )
+            if rid:
+                body_urls.add(url)
+            if not error and rid:
+                records[url].extend(
+                    (child, asset, relation, kind)
+                    for child, asset, relation, _, _ in references(text, url, kind)
+                )
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ValueError(f"Katana import stopped at line {number}") from exc
+    pending = deque([(site, 0)])
+    seen = {}
+    enqueue(store, run, site, site, 0, False)
+    while pending:
+        url, level = pending.popleft()
+        if level >= seen.get(url, float("inf")):
+            continue
+        seen[url] = level
+        links = [(child, False, "katana_reference", "") for child in children[url]]
+        links.extend(records[url])
+        for child, asset, relation, kind in links:
+            if not authorized(child, site, asset, external_assets) or non_text_url(child):
+                continue
+            if (not asset and level >= depth) or (kind == "html" and level > depth):
+                continue
+            child_level = level + (relation not in {"sitemap", "sitemap_index", "robots_sitemap"})
+            enqueue(store, run, site, child, child_level, asset)
+            pending.append((child, child_level))
+    if body_urls.isdisjoint(seen):
+        raise ValueError("no reachable decoded Katana text body for configured seed")
 
 
 def import_katana(
