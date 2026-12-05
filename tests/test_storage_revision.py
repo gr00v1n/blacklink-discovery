@@ -106,3 +106,141 @@ def test_atomic_export_scope_formula_safety_and_split(tmp_path, monkeypatch):
         assert not list((tmp_path / "generations").glob(".tmp-*"))
     finally:
         store.close()
+
+
+def test_export_labels_occurrences_not_hostnames(tmp_path):
+    import csv
+
+    from openpyxl import load_workbook
+
+    from blacklink_discovery.rounds import attach
+
+    text = """// 检查不同位置，而不是按主机名标记
+    function probe() {
+      const u = new URL("path", "https://alpha");
+      return u.href === "https://alpha/path" && new URL("https://beta").host === "beta";
+    }
+    fetch("https://alpha");
+    document.createElementNS("https://schemas.io/v", "svg");
+    fetch("https://schemas.io/v");
+    const xmlns = "https://schemas.io/doc";
+    const defs = {p:"https://types.io/ns",q:"urn:example:q"};
+    emit({"xmlns:p":defs.p,"xmlns:q":defs.q});
+    fetch("https://types.io/ns");
+    // link: 'http://xxxx.xx.xx'
+    fetch("http://xxxx.xx.xx");
+    link("https://cdn.example.org", "https://example.org.live.io", "https://fixture.test");
+    const url = new URL(input, "https://live.io");
+    if (url.href === "https://live.io/") visit(url);
+    """
+    store = Store(str(tmp_path))
+    try:
+        run = store.new_run("purpose")
+        attach(store, "purpose", run)
+        store.save(run, "site", "script", text.encode(), text, "js")
+        for target in (store.export(run), store.export(round_name="purpose")):
+            book = load_workbook(target / "results.xlsx", read_only=True)
+            try:
+                for title in ("发现明细", "域名全部出现"):
+                    with (target / f"{title}.csv").open(encoding="utf-8-sig") as stream:
+                        rows = [r for r in csv.DictReader(stream) if r["decision"] == "hostname"]
+                    expected = {
+                        "alpha": ["测试地址", "测试地址", ""],
+                        "beta": ["测试地址"],
+                        "schemas.io": ["命名空间", "", ""],
+                        "types.io": ["命名空间", ""],
+                        "xxxx.xx.xx": ["占位地址", ""],
+                        "cdn.example.org": ["占位地址"],
+                        "example.org.live.io": [""],
+                        "fixture.test": ["测试地址"],
+                        "live.io": ["", ""],
+                    }
+                    for host, labels in expected.items():
+                        assert [r["usage"] for r in rows if r["host"] == host] == labels
+                    values = iter(book[title].values)
+                    headers = next(values)
+                    assert [
+                        (r[headers.index("host")], dict(zip(headers, r)).get("usage") or "")
+                        for r in values
+                        if r[headers.index("decision")] == "hostname"
+                    ] == [(r["host"], r["usage"]) for r in rows]
+                with (target / "域名汇总.csv").open(encoding="utf-8-sig") as stream:
+                    row = next(r for r in csv.DictReader(stream) if r["host"] == "alpha")
+                    assert set(row["observed_usages"].split(",")) == {"未标注", "测试地址"}
+                    assert row["occurrences"] == "3"
+            finally:
+                book.close()
+    finally:
+        store.close()
+
+
+def test_reviewed_filter_words_are_labels_not_new_decisions(tmp_path):
+    import csv
+    import hashlib
+
+    from blacklink_discovery.decisions import apply_review
+
+    host = "books.example.net"
+    text = """// 封面
+    function cover(s) { return 0 == s.indexOf("http") && -1 == s.indexOf("no-cover") && s.indexOf("books.example.net") === -1 && !s.includes("maybe.example.net"); }
+    function url(u) { return u.startsWith('https://') && !u.includes('books.example.net'); }
+    function title(u, title) { return u.startsWith('https://') && !title.includes('books.example.net'); }
+    function unrelated(u) { return u.startsWith('https://') || !u.includes('books.example.net'); }
+    fetch("https://books.example.net/cover");"""
+    store = Store(str(tmp_path))
+    run = store.new_run("labels")
+    rid = store.save(run, "site", "script", text.encode(), text, "js")
+    reviewed = [
+        dict(r)
+        for r in store.db.execute(
+            "SELECT resource_id,host,start,end,source FROM findings WHERE resource_id=? AND host=? AND host_type!='dns'",
+            (rid, host),
+        )
+    ]
+    store.close()
+    file = tmp_path / "review.json"
+    file.write_text(
+        json.dumps(
+            {
+                "run": run,
+                "items": [
+                    dict(
+                        r,
+                        decision="hostname",
+                        text_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                    )
+                    for r in reviewed
+                ],
+            }
+        )
+    )
+    store = Store(str(tmp_path), read_only=True)
+    apply_review(store, run, str(file))
+    store.close()
+    store = Store(str(tmp_path), read_only=True)
+    try:
+        target = store.export(run)
+        for sheet in ("发现明细", "域名全部出现"):
+            with (target / f"{sheet}.csv").open(encoding="utf-8-sig") as f:
+                rows = list(csv.DictReader(f))
+            assert [r["usage"] for r in rows if r["host"] == host] == [
+                "封面 URL 过滤词",
+                "URL 过滤词",
+                "",
+                "",
+                "占位地址",
+            ]
+            if sheet == "发现明细":
+                unresolved = next(r for r in rows if r["host"] == "maybe.example.net")
+                assert (unresolved["decision"], unresolved["usage"]) == ("uncertain", "")
+        with (target / "域名汇总.csv").open(encoding="utf-8-sig") as f:
+            row = next(r for r in csv.DictReader(f) if r["host"] == host)
+            assert set(row["observed_usages"].split(",")) == {
+                "封面 URL 过滤词",
+                "URL 过滤词",
+                "未标注",
+                "占位地址",
+            }
+            assert row["occurrences"] == "5"
+    finally:
+        store.close()

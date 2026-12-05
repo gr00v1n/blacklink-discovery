@@ -9,7 +9,7 @@ from .text import Positions
 
 
 def filters(run: int, site: str | None, domain: str | None, source: str | None):
-    clauses, values = ["r.run_id=?"], [run]
+    clauses, values = ["f.run_id=?"], [run]
     if site:
         clauses.append("r.site=?")
         values.append(site)
@@ -60,24 +60,35 @@ def domains(
 ) -> dict:
     require_run(store, run)
     where, values = filters(run, site, domain, source)
-    where += " AND f.host_type IN ('dns','ip','single_label')"
+    ambiguous = store.db.execute(
+        "SELECT COUNT(*) FROM (SELECT r.site,f.host FROM effective_findings f "
+        "JOIN resources r ON r.id=f.resource_id WHERE "
+        + where
+        + " AND f.decision='uncertain' GROUP BY r.site,f.host)",
+        values,
+    ).fetchone()[0]
+    where += " AND f.decision='hostname'"
     grouped = (
-        "SELECT r.site,f.host AS domain,f.registered,f.host_type,COUNT(*) AS occurrences,"
-        "COUNT(DISTINCT r.id) AS resources FROM findings f JOIN resources r ON r.id=f.resource_id "
-        f"WHERE {where} GROUP BY r.site,f.host,f.registered,f.host_type"
+        "SELECT r.site,f.host AS domain,f.registered,f.address_type,f.namespace,COUNT(*) AS occurrences,"
+        "COUNT(DISTINCT r.id) AS resources FROM effective_findings f JOIN resources r ON r.id=f.resource_id "
+        f"WHERE {where} GROUP BY r.site,f.host,f.registered,f.address_type,f.namespace"
     )
     total = store.db.execute(f"SELECT COUNT(*) FROM ({grouped})", values).fetchone()[0]
     rows = store.db.execute(
         grouped + " ORDER BY r.site,f.host LIMIT ? OFFSET ?", [*values, limit, offset]
     ).fetchall()
-    return page_result(run, [dict(row) for row in rows], total, limit, offset)
+    report = page_result(run, [dict(row) for row in rows], total, limit, offset)
+    report["ambiguous_groups"] = ambiguous
+    report["candidate_note"] = "Unresolved names are retained; query findings --category ambiguous."
+    return report
 
 
 FINDINGS = (
     "SELECT f.rowid AS row_id,r.run_id,r.id AS resource_id,r.site,r.url,f.host,f.registered,"
     "f.host_type,f.line,f.col AS column,f.start,f.end,f.source,f.method,"
+    "f.address_type,f.namespace,f.category,f.reason,f.decision,f.decision_source,f.review_scope,"
     "SUBSTR(f.evidence,1,1000) AS evidence,r.evidence_path,t.path AS decoded_text_path "
-    "FROM findings f JOIN resources r ON r.id=f.resource_id "
+    "FROM effective_findings f JOIN resources r ON r.id=f.resource_id "
     "LEFT JOIN text_views t ON t.resource_id=r.id "
 )
 
@@ -90,11 +101,31 @@ def findings(
     source: str | None,
     limit: int,
     offset: int,
+    category: str | None = None,
+    related_confirmed: bool = False,
 ) -> dict:
     require_run(store, run)
     where, values = filters(run, site, domain, source)
+    if related_confirmed:
+        where += " AND f.host IN (SELECT host FROM confirmed_hosts WHERE run_id=?)"
+        values.append(run)
+    if category == "address":
+        where += " AND f.decision='hostname'"
+    elif category == "ambiguous":
+        where += " AND f.decision='uncertain'"
+    elif category in {"review", "index_only"}:
+        where += " AND f.review_scope=?"
+        values.append(category)
+    elif category == "nonpublic":
+        where += " AND f.namespace='nonpublic'"
+    elif category in {"syntax", "file", "prose"}:
+        where += " AND f.category=?"
+        values.append(category)
+    elif category is not None:
+        raise ValueError("unknown finding category")
     total = store.db.execute(
-        "SELECT COUNT(*) FROM findings f JOIN resources r ON r.id=f.resource_id WHERE " + where,
+        "SELECT COUNT(*) FROM effective_findings f JOIN resources r ON r.id=f.resource_id WHERE "
+        + where,
         values,
     ).fetchone()[0]
     rows = store.db.execute(
@@ -113,10 +144,10 @@ def findings(
 def evidence(store: Store, run: int, token: str, context_lines: int, max_chars: int) -> dict:
     require_run(store, run)
     try:
-        row_id = int(token.split("-", 1)[0])
+        row_id = int(token.rsplit("-", 1)[0])
     except ValueError as error:
         raise ValueError("invalid finding id; obtain it from findings") from error
-    row = store.db.execute(FINDINGS + "WHERE r.run_id=? AND f.rowid=?", (run, row_id)).fetchone()
+    row = store.db.execute(FINDINGS + "WHERE f.run_id=? AND f.rowid=?", (run, row_id)).fetchone()
     if row is None or finding_id(dict(row)) != token:
         raise ValueError("finding not found or changed; refresh findings for this run")
     item = dict(row)

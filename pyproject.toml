@@ -8,9 +8,11 @@ dependencies = [
   "httpx>=0.28,<1",
   "idna>=3.10,<4",
   "openpyxl>=3.1,<4",
+  "tinycss2>=1.4,<2",
   "tldextract>=5.1,<6",
   "tree-sitter>=0.25,<0.27",
   "tree-sitter-javascript>=0.25,<0.26",
+  "tree-sitter-typescript>=0.23.2,<0.24",
 ]
 
 [project.optional-dependencies]
